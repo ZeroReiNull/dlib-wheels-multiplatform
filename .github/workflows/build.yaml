@@ -79,7 +79,7 @@ jobs:
           - { platform: manylinux_aarch64, os: ubuntu-24.04-arm, arch: aarch64 }
           - { platform: musllinux_x86_64, os: ubuntu-latest, arch: x86_64 }
           - { platform: musllinux_aarch64, os: ubuntu-24.04-arm, arch: aarch64 }
-          - { platform: macosx_arm64, os: macos-14, arch: arm64 }
+          - { platform: macosx_arm64, os: macos-latest, arch: arm64 }
           - { platform: win_amd64, os: windows-latest, arch: AMD64 }
     steps:
       - name: Checkout official dlib
