@@ -4,7 +4,7 @@ Unofficial [dlib](https://github.com/davisking/dlib) wheels for Windows, macOS, 
 
 ## Choose a wheel
 
-Match the filename to your Python interpreter and platform. Builds target standard **CPython 3.10–3.15** with the GIL enabled. For example, Python 3.12 uses `cp312-cp312`.
+Match the filename to your Python interpreter and platform.
 
 | Platform | Architecture | Look for |
 | --- | --- | --- |
