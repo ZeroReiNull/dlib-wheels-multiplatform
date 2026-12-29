@@ -1,34 +1,42 @@
 # dlib Wheels
 
-Unofficial headless [dlib](https://github.com/davisking/dlib) wheels for CPython 3.10–3.15.
+Unofficial [dlib](https://github.com/davisking/dlib) wheels for Windows, macOS, and Linux. Install with pip or uv without a C++ compiler or CMake.
 
 ## Choose a wheel
 
-Match your Python version (`cp312` for 3.12) and platform.
+Match the filename to your Python interpreter and platform.
 
-| Platform | Architecture | Wheel tag |
+| Platform | Architecture | Look for |
 | --- | --- | --- |
 | Windows | x86-64 | `win_amd64` |
 | macOS | Apple Silicon | `macosx_*_arm64` |
-| Linux (glibc) | x86-64, ARM64 | `manylinux_*_x86_64`, `manylinux_*_aarch64` |
-| Linux (musl) | x86-64, ARM64 | `musllinux_*_x86_64`, `musllinux_*_aarch64` |
+| Linux (glibc) | x86-64 or ARM64 | `manylinux` with `x86_64` or `aarch64` |
+| Linux (musl, e.g. Alpine) | x86-64 or ARM64 | `musllinux` with `x86_64` or `aarch64` |
 
-On macOS, `macosx_11_0_arm64` requires macOS 11 or later.
+**On macOS**, the filename gives the minimum OS version.
 
 ## Install
 
-Replace the example filename with yours.
+Open a terminal in the download folder and use the exact filename. This example is for CPython 3.12 on Windows x86-64.
 
 ```sh
 python -m pip install ./dlib-20.0.1-cp312-cp312-win_amd64.whl
-# or
+# Or with uv
 uv pip install ./dlib-20.0.1-cp312-cp312-win_amd64.whl
 ```
 
-## Builds
+Check the installed version in the same environment.
 
-The [workflow](.github/workflows/build.yaml) tests wheels and publishes SHA-256 checksums.
+```sh
+python -c "import dlib; print(dlib.__version__)"
+```
+
+## Build details
+
+The [workflow](.github/workflows/build.yaml) builds headless wheels from official dlib releases, tests each wheel, and publishes `SHA256SUMS.txt` alongside the downloads. Run it manually to check for a new release. Use `force` to rebuild an existing version under a separate tag.
+
+The macOS job builds giflib, libpng, and libjpeg-turbo from source, links them statically, and tests GIF, PNG, and JPEG decoding. It also checks the wheel tags and linked libraries before upload.
 
 ## Credits and licenses
 
-Inspired by [alesanfra/dlib-wheels](https://github.com/alesanfra/dlib-wheels). [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_LICENSES.md)
+Independent project inspired by [alesanfra/dlib-wheels](https://github.com/alesanfra/dlib-wheels). See the [MIT license](LICENSE) for this repository and [third-party notices](THIRD_PARTY_LICENSES.md) for dlib and its dependencies.
