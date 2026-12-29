@@ -13,7 +13,7 @@ Match the filename to your Python interpreter and platform. Builds target standa
 | Linux (glibc) | x86-64 or ARM64 | `manylinux` with `x86_64` or `aarch64` |
 | Linux (musl, e.g. Alpine) | x86-64 or ARM64 | `musllinux` with `x86_64` or `aarch64` |
 
-**On macOS**, the filename gives the minimum OS version. New builds target macOS 11 (`macosx_11_0_arm64`). The [20.0.1 release](https://github.com/ZeroReiNull/dlib-wheels-multiplatform/releases/tag/wheels-v20.0.1) requires macOS 14 (`macosx_14_0_arm64`).
+**On macOS**, the filename gives the minimum OS version.
 
 ## Install
 
