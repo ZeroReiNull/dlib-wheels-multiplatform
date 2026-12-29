@@ -1,20 +1,21 @@
-# Third-Party Licenses
+# Third-party licenses
 
-This repository builds and distributes unofficial precompiled Python wheels of third-party software.
+The [MIT license](LICENSE) covers this repository's original build scripts and documentation. The software distributed in the wheels retains its upstream licenses.
 
 ## dlib
 
-- **Project:** [dlib](https://github.com/davisking/dlib)
-- **Author:** Davis E. King and other contributors
-- **License:** Boost Software License 1.0
-- **License text:** [Official dlib license](https://github.com/davisking/dlib/blob/master/dlib/LICENSE.txt)
+[dlib](https://github.com/davisking/dlib) by Davis E. King and contributors is distributed under the [Boost Software License 1.0](https://github.com/davisking/dlib/blob/master/dlib/LICENSE.txt).
 
-The dlib source code and its compiled binaries remain subject to their applicable upstream license terms.
+## macOS image libraries
 
-Any license applied to the original build scripts or documentation in this repository does not replace, restrict, or supersede the rights granted by the upstream dlib license.
+The [macOS build](.github/workflows/build.yaml) targets Apple Silicon and statically links the following libraries. The build collects their notices in `LICENSE-image-libs.txt` for inclusion in the wheel.
 
-## Disclaimer
+| Library | Version | Upstream notices |
+| --- | --- | --- |
+| [giflib](https://giflib.sourceforge.net/) | 6.1.3 | MIT license in `COPYING` |
+| [libpng](https://www.libpng.org/pub/png/libpng.html) | 1.6.59 | [PNG Reference Library License v2](https://github.com/pnggroup/libpng/blob/v1.6.59/LICENSE) |
+| [libjpeg-turbo](https://libjpeg-turbo.org/) | 3.2.2 | [License overview](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/3.2.2/LICENSE.md) and [IJG license](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/3.2.2/README.ijg) |
 
-This repository is an independent binary distribution project and is not affiliated with or endorsed by the official dlib maintainers.
+This software is based in part on the work of the Independent JPEG Group.
 
-Additional third-party licenses may apply to dependencies included in distributed binaries.
+Dependencies can vary by platform and release. This project is independent of the upstream maintainers.
