@@ -16,7 +16,7 @@ python -m pip install ./dlib-*.whl
 
 - **Python:** CPython 3.10–3.15
 - **Windows:** x86-64
-- **macOS:** Apple Silicon, macOS 14+
+- **macOS:** Apple Silicon, macOS 11+
 - **Linux:** x86-64 / ARM64 (manylinux and musllinux)
 
 Availability depends on the release assets.

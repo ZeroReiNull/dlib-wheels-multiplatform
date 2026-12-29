@@ -90,6 +90,86 @@ jobs:
           path: dlib
           persist-credentials: false
 
+      - name: Build static image libraries for macOS 11
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/image-libs"
+          mkdir -p "$prefix/include" "$prefix/lib"
+          cd "$RUNNER_TEMP"
+
+          download_source() {
+            local archive=${1##*/} sha=$2 url
+            for url in "$1" "${3:-}"; do
+              [[ -n "$url" ]] || break
+              if curl -fsSL --retry 3 "$url" -o "$archive" &&
+                echo "$sha  $archive" | shasum -a 256 -c -; then
+                tar -xf "$archive"
+                return
+              fi
+            done
+            echo "::error::Could not download and verify $archive"
+            exit 1
+          }
+
+          download_source https://downloads.sourceforge.net/project/giflib/giflib-6.x/giflib-6.1.3.tar.gz \
+            b65b66b99f0424b93525f987386f22fc5efb9da2bfc92ad4a532249aaffbab0e \
+            https://deb.debian.org/debian/pool/main/g/giflib/giflib_6.1.3.orig.tar.gz
+          download_source https://downloads.sourceforge.net/project/libpng/libpng16/1.6.59/libpng-1.6.59.tar.xz \
+            d80dd2a38a37f803cb9b6ac7b14bd6e74ddc3b654780a8380bdf93523fdb4389 \
+            https://distfiles.macports.org/libpng/libpng-1.6.59.tar.xz
+          download_source https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.2/libjpeg-turbo-3.2.2.tar.gz \
+            6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a
+
+          make -C giflib-6.1.3 libgif.a CC="clang -arch arm64"
+          cp giflib-6.1.3/gif_lib.h "$prefix/include/"
+          cp giflib-6.1.3/libgif.a "$prefix/lib/"
+
+          build_static() {
+            local src=$1
+            shift
+            cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_IGNORE_PREFIX_PATH=/opt/homebrew "$@"
+            cmake --build "$src/build" --parallel --target install
+          }
+          build_static libpng-1.6.59 -DPNG_SHARED=OFF -DPNG_FRAMEWORK=OFF \
+            -DPNG_TESTS=OFF -DPNG_TOOLS=OFF
+          build_static libjpeg-turbo-3.2.2 -DENABLE_SHARED=OFF -DWITH_JPEG8=ON \
+            -DREQUIRE_SIMD=ON -DWITH_TOOLS=OFF -DWITH_TESTS=OFF
+
+          # Include the bundled libraries' notices in each wheel via setuptools.
+          {
+            echo "This software is based in part on the work of the Independent JPEG Group."
+            cat giflib-6.1.3/COPYING libpng-1.6.59/LICENSE libjpeg-turbo-3.2.2/{LICENSE.md,README.ijg}
+          } > "$GITHUB_WORKSPACE/dlib/LICENSE-image-libs.txt"
+
+          # Apply the same search paths to dlib's nested CMake link checks.
+          cat > "$prefix/images.cmake" <<'CMAKE'
+          set(CMAKE_IGNORE_PREFIX_PATH /opt/homebrew)
+          set(CMAKE_PREFIX_PATH "${CMAKE_CURRENT_LIST_DIR}")
+          set(CMAKE_REQUIRE_FIND_PACKAGE_GIF ON)
+          set(CMAKE_REQUIRE_FIND_PACKAGE_PNG ON)
+          set(CMAKE_REQUIRE_FIND_PACKAGE_JPEG ON)
+          CMAKE
+          echo "CMAKE_TOOLCHAIN_FILE=$prefix/images.cmake" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET" >> "$GITHUB_ENV"
+
+          cat > "$RUNNER_TEMP/test_images.py" <<'PY'
+          import dlib
+          from PIL import Image
+
+          for ext in ("gif", "png", "jpg"):
+              path = f"sample.{ext}"
+              Image.new("RGB", (8, 6), "red").save(path)
+              image = dlib.load_rgb_image(path)
+              assert image.shape == (6, 8, 3), ext
+              assert image[0, 0, 0] > 240 and image[0, 0, 1:].max() < 15, ext
+          PY
+
       - name: Build and test wheels
         uses: pypa/cibuildwheel@v4.2.1
         with:
@@ -103,6 +183,7 @@ jobs:
           CIBW_ENVIRONMENT: >-
             DLIB_NO_GUI_SUPPORT=ON
             EXPECTED_DLIB_VERSION=${{ needs.resolve.outputs.version }}
+          CIBW_TEST_REQUIRES_MACOS: "numpy pillow"
           CIBW_TEST_COMMAND: >-
             python -c "import os, dlib;
             from importlib.metadata import version;
@@ -111,7 +192,23 @@ jobs:
             assert actual == expected or (expected.count('.') == 1 and actual == expected + '.0');
             assert dlib.__version__ == actual;
             assert callable(dlib.get_frontal_face_detector())"
-          MACOSX_DEPLOYMENT_TARGET: "14.0"
+            ${{ runner.os == 'macOS' && '&& python "$RUNNER_TEMP/test_images.py"' || '' }}
+
+      - name: Verify macOS wheel tags and static image linkage
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for wheel in wheelhouse/*.whl; do
+            [[ "$wheel" == *-macosx_11_0_arm64.whl ]] || { echo "Unexpected tag: $wheel"; exit 1; }
+            unzip -p "$wheel" '_dlib_pybind11*.so' > "$RUNNER_TEMP/dlib.so"
+            links=$(otool -L "$RUNNER_TEMP/dlib.so")
+            echo "$links"
+            if grep -Eq '/opt/homebrew/|/lib(gif|png|jpeg)[^/]*\.dylib' <<< "$links"; then
+              echo "::error::Unexpected dynamic image dependency in $wheel"
+              exit 1
+            fi
+          done
 
       - name: Upload wheels
         uses: actions/upload-artifact@v7
@@ -180,7 +277,7 @@ jobs:
           set -euo pipefail
           gh release create "$TAG" dist/* \
             --title "dlib ${VERSION#v} Wheels" \
-            --notes "Unofficial binary builds of https://github.com/davisking/dlib/releases/tag/$VERSION. Built by https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID. Includes SHA256SUMS.txt. macOS 14+ ARM64, Windows AMD64, and Linux manylinux/musllinux x86_64/aarch64." \
+            --notes "Unofficial binary builds of https://github.com/davisking/dlib/releases/tag/$VERSION. Built by https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID. Includes SHA256SUMS.txt. macOS 11+ ARM64, Windows AMD64, and Linux manylinux/musllinux x86_64/aarch64." \
             --latest=false \
             --draft
           gh release edit "$TAG" --draft=false
