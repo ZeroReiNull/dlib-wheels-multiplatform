@@ -17,7 +17,7 @@ Match the filename to your Python interpreter and platform.
 
 ## Install
 
-Open a terminal in the download folder and use the exact filename. This example is for CPython 3.12 on Windows x86-64.
+Replace the example filename with yours.
 
 ```sh
 python -m pip install ./dlib-20.0.1-cp312-cp312-win_amd64.whl
