@@ -2,8 +2,6 @@
 
 Unofficial [dlib](https://github.com/davisking/dlib) wheels for Windows, macOS, and Linux. Install with pip or uv without a C++ compiler or CMake.
 
-**[Download wheels](https://github.com/ZeroReiNull/dlib-wheels-multiplatform/releases)** · [Build history](https://github.com/ZeroReiNull/dlib-wheels-multiplatform/actions/workflows/build.yaml) · [Windows archive](archive/windows-amd64/)
-
 ## Choose a wheel
 
 Match the filename to your Python interpreter and platform. Builds target standard **CPython 3.10–3.15** with the GIL enabled. For example, Python 3.12 uses `cp312-cp312`.
