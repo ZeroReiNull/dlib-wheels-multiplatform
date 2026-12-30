@@ -22,12 +22,14 @@ concurrency:
 
 jobs:
   resolve:
-    name: Resolve dlib version
+    name: Resolve dlib and Python versions
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.check.outputs.version }}
       tag: ${{ steps.check.outputs.tag }}
       build: ${{ steps.check.outputs.build }}
+      requires: ${{ steps.check.outputs.requires }}
+      expected: ${{ steps.check.outputs.expected }}
     steps:
       - name: Check upstream and existing release
         id: check
@@ -53,31 +55,87 @@ jobs:
             exit 1
           fi
 
-          TAG="wheels-$VERSION"
-          BUILD=true
+          curl -fsSL --retry 3 --retry-all-errors --connect-timeout 10 --max-time 30 \
+            https://peps.python.org/api/release-cycle.json -o cycles.json
+          VERSION="$VERSION" python - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
 
-          if RESPONSE=$(gh api "repos/$GH_REPO/releases/tags/$TAG" 2>release-error.txt); then
-            if [[ "$FORCE" == "true" ]]; then
-              TAG="${TAG}-r${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-            elif jq -e '(.draft == false) and any(.assets[]?; .name == "SHA256SUMS.txt") and ([.assets[]? | select(.name | endswith(".whl"))] | length >= 36)' <<< "$RESPONSE" >/dev/null; then
-              BUILD=false
-            else
-              echo "::error::Existing release is a draft or missing checksums. Repair it manually or run with force."
-              exit 1
-            fi
-          elif ! grep -q 'HTTP 404' release-error.txt; then
-            cat release-error.txt >&2
-            exit 1
-          fi
+          # Include EOL branches in the rolling window, but never prereleases.
+          window = 6
+          cycles = json.loads(Path('cycles.json').read_text())
+          minors = sorted(
+              int(key.split('.')[1]) for key, info in cycles.items()
+              if re.fullmatch(r'3\.[0-9]+', key)
+              and info['status'] in ('bugfix', 'security', 'end-of-life')
+          )[-window:]
+          if len(minors) != window or minors != list(range(minors[0], minors[0] + window)):
+              raise SystemExit(f'Expected {window} consecutive final CPython releases')
+          requires = f'>=3.{minors[0]},<3.{minors[-1] + 1}'
+          pythons = [f'cp3{minor}' for minor in minors]
 
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
-          {
-            echo "### dlib $VERSION"
-            echo "Build: $BUILD"
-            echo "Release: $TAG"
-          } >> "$GITHUB_STEP_SUMMARY"
+          # Use the same wheel checks for published assets and newly built files.
+          version = os.environ['VERSION']
+          number = version.removeprefix('v')
+          ver = re.escape(number) + (r'(?:\.0)?' if number.count('.') == 1 else '')
+          platforms = {
+              'manylinux_x86_64': 'manylinux.*_x86_64',
+              'manylinux_aarch64': 'manylinux.*_aarch64',
+              'musllinux_x86_64': 'musllinux.*_x86_64',
+              'musllinux_aarch64': 'musllinux.*_aarch64',
+              'macosx_arm64': 'macosx_.*_arm64',
+              'win_amd64': 'win_amd64',
+          }
+          expected = {
+              f'{py}-{platform}': rf'dlib-{ver}-{py}-{py}-{pattern}\.whl'
+              for py in pythons for platform, pattern in platforms.items()
+          }
+
+          def get_release(tag):
+              result = subprocess.run(
+                  ['gh', 'api', f"repos/{os.environ['GH_REPO']}/releases/tags/{tag}"],
+                  text=True, capture_output=True,
+              )
+              if result.returncode == 0:
+                  return json.loads(result.stdout)
+              if 'HTTP 404' in result.stderr:
+                  return None
+              raise SystemExit(result.stderr)
+
+          # Only add a range suffix when an earlier release used a different Python set.
+          base = f'wheels-{version}'
+          build = True
+          for tag in (base, f'{base}-{pythons[0]}-{pythons[-1]}'):
+              release = get_release(tag)
+              if release is None:
+                  break
+              if os.environ['FORCE'] == 'true':
+                  tag += f"-r{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+                  break
+              names = {asset['name'] for asset in release['assets']}
+              if release['draft'] or 'SHA256SUMS.txt' not in names:
+                  raise SystemExit(f'{tag} is a draft or missing checksums. Repair it or use force.')
+              if all(any(re.fullmatch(pattern, name) for name in names)
+                     for pattern in expected.values()):
+                  build = False
+                  break
+              if tag != base or sum(n.endswith('.whl') for n in names) < len(expected):
+                  raise SystemExit(f'Incomplete release {tag}. Repair it or use force.')
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'version={version}', file=output)
+              print(f'tag={tag}', file=output)
+              print(f'build={str(build).lower()}', file=output)
+              print(f'requires={requires}', file=output)
+              print(f'expected={json.dumps(expected)}', file=output)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              print(f'### dlib {version}', file=summary)
+              print(f'CPython 3.{minors[0]}–3.{minors[-1]} · {len(expected)} wheels', file=summary)
+              print(f'Build: {build} · Release: {tag}', file=summary)
+          PY
 
   build:
     name: ${{ matrix.platform }}
@@ -191,7 +249,7 @@ jobs:
           CIBW_ARCHS: ${{ matrix.arch }}
           CIBW_BUILD: cp3*-${{ matrix.platform }}
           CIBW_SKIP: "cp3*t-*"
-          CIBW_PROJECT_REQUIRES_PYTHON: ">=3.10,<3.16"
+          CIBW_PROJECT_REQUIRES_PYTHON: ${{ needs.resolve.outputs.requires }}
           CIBW_BUILD_VERBOSITY: 1
           CIBW_ENVIRONMENT: >-
             DLIB_NO_GUI_SUPPORT=ON
@@ -248,33 +306,25 @@ jobs:
 
       - name: Validate all platforms and versions
         env:
-          VERSION: ${{ needs.resolve.outputs.version }}
+          EXPECTED: ${{ needs.resolve.outputs.expected }}
         run: |
           python - <<'PY'
+          import json
           import os
+          import re
           from pathlib import Path
 
+          expected = json.loads(os.environ['EXPECTED'])
           names = [p.name for p in Path('dist').glob('*.whl')]
-          version = os.environ['VERSION'].removeprefix('v')
-          versions = (version, version + '.0') if version.count('.') == 1 else (version,)
-          pythons = ('cp310', 'cp311', 'cp312', 'cp313', 'cp314', 'cp315')
-          platforms = (
-              ('manylinux', 'x86_64'), ('manylinux', 'aarch64'),
-              ('musllinux', 'x86_64'), ('musllinux', 'aarch64'),
-              ('macosx', 'arm64'), ('win', 'amd64'),
-          )
           missing = [
-              f'{py} / {system}-{arch}'
-              for py in pythons for system, arch in platforms
-              if not any(
-                  name.startswith(tuple(f'dlib-{v}-{py}-{py}-' for v in versions))
-                  and system in name
-                  and name.endswith(f'{arch}.whl')
-                  for name in names
-              )
+              target for target, pattern in expected.items()
+              if not any(re.fullmatch(pattern, name) for name in names)
           ]
           if missing:
-              raise SystemExit('Missing wheels: ' + ', '.join(missing))
+              raise SystemExit('Missing wheels: ' + ', '.join(missing)
+                               + '. Check that the pinned cibuildwheel supports these targets.')
+          if len(names) != len(expected):
+              raise SystemExit(f'Expected {len(expected)} wheels, got {len(names)}')
           print(f'Validated {len(names)} wheels')
           PY
           cd dist
