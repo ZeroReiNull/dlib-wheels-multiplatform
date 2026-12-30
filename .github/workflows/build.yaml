@@ -108,11 +108,6 @@ jobs:
 
           tag = f'wheels-{version}'
           release = get_release(tag)
-          # The original 20.1 release used a run-specific tag. Keep its download URLs.
-          if release is None and version == 'v20.1':
-              release = get_release('wheels-v20.1-r52795355079-1')
-              if release:
-                  tag = release['tag_name']
           force = os.environ['FORCE'] == 'true'
 
           # Keep all historical wheels in the checksum manifest, even after rollover.
