@@ -1,0 +1,112 @@
+name: Check Dependabot updates
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+jobs:
+  check:
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      eligible: ${{ steps.verify.outputs.eligible }}
+    steps:
+      # Read metadata only. Never check out or run the PR in this workflow.
+      - name: Verify Action pins and build targets
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import base64, json, os, re, subprocess, tomllib
+          from pathlib import Path
+          from urllib.request import urlopen
+
+          def api(path):
+              return json.loads(subprocess.check_output(['gh', 'api', 'repos/' + path]))
+
+          def read(repo, ref, path):
+              data = api(f'{repo}/contents/{path}?ref={ref}')
+              return base64.b64decode(data['content']).decode()
+
+          pr = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())['pull_request']
+          repo = os.environ['GITHUB_REPOSITORY']
+          base, head = pr['base']['sha'], pr['head']['sha']
+          diff = api(f'{repo}/compare/{base}...{head}')
+          path = '.github/workflows/build.yaml'
+          if (len(diff['files']) != 1 or diff['files'][0]['filename'] != path
+                  or diff['files'][0]['status'] != 'modified' or diff['ahead_by'] != 1):
+              raise SystemExit('Unexpected changes. Review manually.')
+
+          inputs = {
+              'actions/checkout': 'repository ref path persist-credentials',
+              'actions/upload-artifact': 'name path if-no-files-found retention-days',
+              'actions/download-artifact': 'pattern path merge-multiple',
+              'pypa/cibuildwheel': 'package-dir',
+          }
+          pin = re.compile(r'        uses: ([\w/-]+)@([0-9a-f]{40}) # v(\d+\.\d+\.\d+)')
+          before = read(repo, base, path).splitlines()
+          after = read(repo, head, path).splitlines()
+          changed = 0
+          for old, new in zip(before, after, strict=True):
+              if old == new:
+                  continue
+              a, b = pin.fullmatch(old), pin.fullmatch(new)
+              if not a or not b or a[1] != b[1] or b[1] not in inputs:
+                  raise SystemExit('Only existing Action pins may change.')
+              action, sha, version = b.groups()
+              prev, next_ = (tuple(map(int, v.split('.'))) for v in (a[3], version))
+              if next_[0] != prev[0] or next_ <= prev:
+                  print(f'{action} v{version} requires manual review.')
+                  raise SystemExit(0)
+              tag = 'v' + version
+              release = api(f'{action}/releases/tags/{tag}')
+              if release['prerelease'] or release['draft'] or api(f'{action}/commits/{tag}')['sha'] != sha:
+                  raise SystemExit(f'{action} does not match a stable release.')
+              metadata = read(action, sha, 'action.yml')
+              for key in inputs[action].split():
+                  if not re.search(rf'^  {key}:', metadata, re.M):
+                      raise SystemExit(f'Missing input {action}: {key}')
+              if action == 'pypa/cibuildwheel':
+                  config = tomllib.loads(read(action, sha, 'cibuildwheel/resources/build-platforms.toml'))
+                  ids = {row['identifier'] for os_name in ('linux', 'windows', 'macos')
+                         for row in config[os_name]['python_configurations']}
+                  with urlopen('https://peps.python.org/api/release-cycle.json', timeout=20) as r:
+                      cycles = json.load(r)
+                  minors = sorted(int(v[2:]) for v, data in cycles.items() if re.fullmatch(r'3\.\d+', v)
+                                  and data['status'] in ('bugfix', 'security', 'end-of-life'))[-6:]
+                  targets = re.findall(r"^ +'(\w+)': \('[^']+', '[^']+',", '\n'.join(after), re.M)
+                  missing = {f'cp3{m}-{t}' for m in minors for t in targets} - ids
+                  if len(minors) != 6 or len(targets) != 6 or missing:
+                      raise SystemExit(f'Check cibuildwheel coverage. Missing: {sorted(missing)}')
+              print(f'Checked {action} {tag}')
+              changed += 1
+
+          if changed:
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+                  print('eligible=true', file=out)
+          PY
+
+  merge:
+    needs: check
+    if: needs.check.outputs.eligible == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge the checked revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR" --squash --auto --match-head-commit "$HEAD_SHA"
