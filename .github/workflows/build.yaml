@@ -8,7 +8,7 @@ on:
         type: string
         required: false
       force:
-        description: "Rebuild existing release"
+        description: "Force rebuild"
         type: boolean
         default: false
 
