@@ -27,7 +27,7 @@ jobs:
       head: ${{ steps.verify.outputs.head }}
     steps:
       # Read metadata only. Never check out or run the PR in this workflow.
-      - name: Verify Action pins and build targets
+      - name: Verify the cibuildwheel pin and build targets
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
@@ -66,54 +66,42 @@ jobs:
                   or not diff['commits'][0]['commit']['verification']['verified']):
               raise SystemExit('Unexpected changes. Review manually.')
 
-          inputs = {
-              'actions/checkout': 'repository ref path persist-credentials',
-              'actions/upload-artifact': 'name path if-no-files-found retention-days',
-              'actions/download-artifact': 'pattern path merge-multiple',
-              'pypa/cibuildwheel': 'package-dir',
-          }
-          pin = re.compile(r'        uses: ([\w/-]+)@([0-9a-f]{40}) # v(\d+\.\d+\.\d+)')
           before = read(repo, base, path).splitlines()
           after = read(repo, head, path).splitlines()
-          changed = 0
-          for old, new in zip(before, after, strict=True):
-              if old == new:
-                  continue
-              a, b = pin.fullmatch(old), pin.fullmatch(new)
-              if not a or not b or a[1] != b[1] or b[1] not in inputs:
-                  raise SystemExit('Only existing Action pins may change.')
-              action, sha, version = b.groups()
-              prev, next_ = (tuple(map(int, v.split('.'))) for v in (a[3], version))
-              if next_[0] != prev[0] or next_ <= prev:
-                  print(f'{action} v{version} requires manual review.')
-                  raise SystemExit(0)
-              tag = 'v' + version
-              release = api(f'{action}/releases/tags/{tag}')
-              if release['prerelease'] or release['draft'] or api(f'{action}/commits/{tag}')['sha'] != sha:
-                  raise SystemExit(f'{action} does not match a stable release.')
-              metadata = read(action, sha, 'action.yml')
-              for key in inputs[action].split():
-                  if not re.search(rf'^  {key}:', metadata, re.M):
-                      raise SystemExit(f'Missing input {action}: {key}')
-              if action == 'pypa/cibuildwheel':
-                  config = tomllib.loads(read(action, sha, 'cibuildwheel/resources/build-platforms.toml'))
-                  ids = {row['identifier'] for os_name in ('linux', 'windows', 'macos')
-                         for row in config[os_name]['python_configurations']}
-                  with urlopen('https://peps.python.org/api/release-cycle.json', timeout=20) as r:
-                      cycles = json.load(r)
-                  minors = sorted(int(v[2:]) for v, data in cycles.items() if re.fullmatch(r'3\.\d+', v)
-                                  and data['status'] in ('bugfix', 'security', 'end-of-life'))[-6:]
-                  targets = re.findall(r"^ +'(\w+)': \('[^']+', '[^']+',", '\n'.join(after), re.M)
-                  missing = {f'cp3{m}-{t}' for m in minors for t in targets} - ids
-                  if len(minors) != 6 or len(targets) != 6 or missing:
-                      raise SystemExit(f'Check cibuildwheel coverage. Missing: {sorted(missing)}')
-              print(f'Checked {action} {tag}')
-              changed += 1
+          changes = [(a, b) for a, b in zip(before, after, strict=True) if a != b]
+          pin = re.compile(r'        uses: pypa/cibuildwheel@([0-9a-f]{40}) # v(\d+\.\d+\.\d+)')
+          if len(changes) != 1 or not all(pin.fullmatch(line) for line in changes[0]):
+              print('Only a standalone cibuildwheel update can merge automatically.')
+              raise SystemExit(0)
 
-          if changed:
-              with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-                  print(f"pr={pr['number']}", file=out)
-                  print(f'head={head}', file=out)
+          old, new = (pin.fullmatch(line) for line in changes[0])
+          previous, version = (tuple(map(int, m[2].split('.'))) for m in (old, new))
+          if version[0] != previous[0] or version <= previous or old[1] == new[1]:
+              print('This version change requires manual review.')
+              raise SystemExit(0)
+
+          action, sha, tag = 'pypa/cibuildwheel', new[1], 'v' + new[2]
+          release = api(f'{action}/releases/tags/{tag}')
+          if release['prerelease'] or release['draft'] or api(f'{action}/commits/{tag}')['sha'] != sha:
+              raise SystemExit(f'{action} does not match a stable release.')
+          if not re.search(r'^  package-dir:', read(action, sha, 'action.yml'), re.M):
+              raise SystemExit('Missing cibuildwheel input: package-dir')
+
+          config = tomllib.loads(read(action, sha, 'cibuildwheel/resources/build-platforms.toml'))
+          ids = {row['identifier'] for os_name in ('linux', 'windows', 'macos')
+                 for row in config[os_name]['python_configurations']}
+          with urlopen('https://peps.python.org/api/release-cycle.json', timeout=20) as r:
+              cycles = json.load(r)
+          minors = sorted(int(v[2:]) for v, data in cycles.items() if re.fullmatch(r'3\.\d+', v)
+                          and data['status'] in ('bugfix', 'security', 'end-of-life'))[-6:]
+          targets = re.findall(r"^ +'(\w+)': \('[^']+', '[^']+',", '\n'.join(after), re.M)
+          missing = {f'cp3{m}-{t}' for m in minors for t in targets} - ids
+          if len(minors) != 6 or len(targets) != 6 or missing:
+              raise SystemExit(f'Check cibuildwheel coverage. Missing: {sorted(missing)}')
+          print(f'Checked {action} {tag}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              print(f"pr={pr['number']}", file=out)
+              print(f'head={head}', file=out)
           PY
 
   merge:

@@ -4,7 +4,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    allow:
+      - dependency-name: "pypa/cibuildwheel"
     groups:
       actions:
-        patterns: ["*"]
+        patterns: ["pypa/cibuildwheel"]
         update-types: [minor, patch]
