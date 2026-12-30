@@ -108,16 +108,14 @@ jobs:
 
           tag = f'wheels-{version}'
           release = get_release(tag)
-          if release and os.environ['FORCE'] == 'true':
-              tag += f"-r{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
-              release = None
+          force = os.environ['FORCE'] == 'true'
 
           # Keep all historical wheels in the checksum manifest, even after rollover.
           previous = {}
           repair = False
           if release:
               if release['draft']:
-                  raise SystemExit(f'{tag} is a draft. Repair it manually or use force.')
+                  raise SystemExit(f'{tag} is a draft. Repair it before rebuilding.')
               assets = {a['name']: a for a in release['assets']}
               for name, asset in assets.items():
                   if not name.endswith('.whl'):
@@ -137,7 +135,7 @@ jobs:
               targets = []
               for py in pythons:
                   wheel = rf'dlib-{ver}-{py}-{py}-{pattern}\.whl'
-                  if not any(re.fullmatch(wheel, name) for name in previous):
+                  if force or not any(re.fullmatch(wheel, name) for name in previous):
                       target = f'{py}-{platform}'
                       expected[target] = wheel
                       targets.append(target)
@@ -145,7 +143,7 @@ jobs:
                   matrix.append(dict(platform=platform, os=runner, arch=arch, targets=' '.join(targets)))
 
           if release and release.get('immutable') and (matrix or repair):
-              raise SystemExit(f'{tag} is immutable. Use force to build a separate release.')
+              raise SystemExit(f'{tag} is immutable and cannot be updated in place.')
 
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               print(f'version={version}', file=output)
@@ -356,7 +354,7 @@ jobs:
           cd dist
           sha256sum *.whl > SHA256SUMS.txt
 
-      - name: Append missing wheels and refresh checksums
+      - name: Update existing release and refresh checksums
         if: needs.resolve.outputs.release_id != ''
         env:
           GH_TOKEN: ${{ github.token }}
@@ -364,12 +362,16 @@ jobs:
           TAG: ${{ needs.resolve.outputs.tag }}
           RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
           PREVIOUS: ${{ needs.resolve.outputs.previous }}
+          FORCE: ${{ inputs.force }}
+          EXPECTED: ${{ needs.resolve.outputs.expected }}
         run: |
           python - <<'PY'
           import hashlib
           import json
           import os
+          import re
           import subprocess
+          import time
           from pathlib import Path
 
           tag = os.environ['TAG']
@@ -381,45 +383,113 @@ jobs:
           def gh(*args):
               return subprocess.check_output(['gh', *args], text=True)
 
-          def verify(expected):
+          def assets():
               release = json.loads(gh('api', f'{api}/tags/{tag}'))
               if str(release['id']) != os.environ['RELEASE_ID'] or release['draft'] or release.get('immutable'):
                   raise SystemExit(f'Release {tag} changed or is read-only')
-              assets = {a['name']: a for a in release['assets']}
-              actual = {n: a.get('digest') for n, a in assets.items() if n.endswith('.whl')}
+              return {a['name']: a for a in release['assets']}
+
+          def verify(expected):
+              current = assets()
+              actual = {n: a.get('digest') for n, a in current.items() if n.endswith('.whl')}
               if actual != {n: 'sha256:' + digest for n, digest in expected.items()}:
                   raise SystemExit('Remote wheels differ from the build plan. Run the workflow again.')
-              return assets.get(manifest.name)
+              return current
 
-          verify(previous)
+          # Match by interpreter and platform, since a rebuild can change the OS tag.
+          force = os.environ['FORCE'] == 'true'
           merged = previous.copy()
+          replacements = {}
+          if force:
+              for target, pattern in json.loads(os.environ['EXPECTED']).items():
+                  matches = [n for n in previous if re.fullmatch(pattern, n)]
+                  if len(matches) > 1:
+                      raise SystemExit(f'Ambiguous existing wheels for {target}')
+                  if matches:
+                      wheel = next(w for w in wheels if re.fullmatch(pattern, w.name))
+                      replacements[wheel.name] = matches[0]
+                      del merged[matches[0]]
           for wheel in wheels:
-              if wheel.name in previous:
-                  raise SystemExit(f'Refusing to replace {wheel.name}')
+              if wheel.name in merged:
+                  raise SystemExit(f'Unexpected duplicate wheel: {wheel.name}')
               merged[wheel.name] = hashlib.sha256(wheel.read_bytes()).hexdigest()
-          if wheels:
-              gh('release', 'upload', tag, *map(str, wheels))
 
-          # Never overwrite wheels. Only replace the manifest after verifying all digests.
-          old = verify(merged)
+          current = verify(previous)
+          if wheels and not force:
+              gh('release', 'upload', tag, *map(str, wheels))
+              current = verify(merged)
+
           manifest.write_text(''.join(f'{merged[n]}  {n}\n' for n in sorted(merged)))
           digest = 'sha256:' + hashlib.sha256(manifest.read_bytes()).hexdigest()
-          if not old or old.get('digest') != digest:
-              if old:
-                  backup = f"{api}/assets/{old['id']}"
-                  gh('api', '-X', 'PATCH', backup, '-f', f"name={manifest.name}.backup-{old['id']}")
-              try:
-                  gh('release', 'upload', tag, manifest.name)
-              except subprocess.CalledProcessError:
-                  if old:
-                      gh('api', '-X', 'PATCH', backup, '-f', f'name={manifest.name}')
-                  raise
-              if (verify(merged) or {}).get('digest') != digest:
-                  raise SystemExit('Checksum upload verification failed. Run the workflow again.')
-              if old:
-                  gh('api', '-X', 'DELETE', backup)
+          pending = {w.name: w for w in wheels} if force else {}
+          if current.get(manifest.name, {}).get('digest') != digest:
+              pending[manifest.name] = manifest
+              if manifest.name in current:
+                  replacements[manifest.name] = manifest.name
+
+          # Stage and verify every replacement before renaming any published asset.
+          run = f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+          suffix = f'.pending-{run}'
+          staged_names = {name + suffix for name in pending}
+          if staged_names.intersection(current):
+              raise SystemExit('Staging name conflict. Check the release before retrying.')
+          history = []
+          backups = {}
+
+          def rename(asset, name):
+              gh('api', '-X', 'PATCH', f"{api}/assets/{asset['id']}", '-f', f'name={name}')
+
+          def cleanup(files):
+              for name, asset in files.items():
+                  try:
+                      gh('api', '-X', 'DELETE', f"{api}/assets/{asset['id']}")
+                      time.sleep(1)
+                  except subprocess.CalledProcessError:
+                      print(f'::warning::Could not remove temporary asset {name}')
+
+          try:
+              for name, path in pending.items():
+                  staged = Path(name + suffix)
+                  os.link(path, staged)
+                  gh('release', 'upload', tag, str(staged))
+                  time.sleep(1)
+              snapshot = verify(previous if force else merged)
+              for name in pending:
+                  asset = snapshot[name + suffix]
+                  want = digest if name == manifest.name else 'sha256:' + merged[name]
+                  if asset.get('digest') != want or asset['state'] != 'uploaded':
+                      raise RuntimeError(f'Invalid staged upload for {name}')
+
+              # Keep the originals under temporary names until the full set verifies.
+              for name in pending:
+                  if name in replacements:
+                      old = snapshot[replacements[name]]
+                      backup = old['name'] + f'.backup-{run}'
+                      history.append(old)
+                      rename(old, backup)
+                      backups[backup] = old
+                  staged = snapshot[name + suffix]
+                  history.append(staged)
+                  rename(staged, name)
+                  time.sleep(2)
+              if verify(merged).get(manifest.name, {}).get('digest') != digest:
+                  raise RuntimeError('Published checksum verification failed')
+          except (Exception, KeyboardInterrupt, SystemExit):
+              # A failed request may already have succeeded on GitHub. Check by ID.
+              live = {a['id']: a['name'] for a in assets().values()}
+              for asset in reversed(history):
+                  if live.get(asset['id']) != asset['name']:
+                      try:
+                          rename(asset, asset['name'])
+                          time.sleep(1)
+                      except subprocess.CalledProcessError:
+                          print(f"::error::Could not restore asset {asset['id']}. Check the release backups.")
+              cleanup({n: a for n, a in assets().items() if n in staged_names})
+              raise
+          cleanup(backups)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
-              print(f'### {tag} · {len(wheels)} added · {len(merged)} wheels total', file=summary)
+              replaced = len(replacements.keys() & merged.keys())
+              print(f'### {tag} · {replaced} replaced · {len(wheels) - replaced} added · {len(merged)} total', file=summary)
           PY
 
       - name: Create and publish release
