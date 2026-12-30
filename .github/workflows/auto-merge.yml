@@ -3,22 +3,28 @@ name: Check Dependabot updates
 on:
   pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review, edited]
+    types: [opened, reopened, synchronize, ready_for_review]
+  # Recheck the open update group when the review rules change.
+  push:
+    branches: [main]
+    paths: [.github/workflows/auto-merge.yml]
 
 permissions: {}
 
 jobs:
   check:
     if: >-
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      !github.event.pull_request.draft &&
-      (github.event.action != 'edited' || github.event.changes.title != null)
+      github.event_name == 'push' ||
+      (github.event.pull_request.user.login == 'dependabot[bot]' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       !github.event.pull_request.draft)
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pull-requests: read
     outputs:
-      eligible: ${{ steps.verify.outputs.eligible }}
+      pr: ${{ steps.verify.outputs.pr }}
+      head: ${{ steps.verify.outputs.head }}
     steps:
       # Read metadata only. Never check out or run the PR in this workflow.
       - name: Verify Action pins and build targets
@@ -38,13 +44,26 @@ jobs:
               data = api(f'{repo}/contents/{path}?ref={ref}')
               return base64.b64decode(data['content']).decode()
 
-          pr = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())['pull_request']
+          event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
           repo = os.environ['GITHUB_REPOSITORY']
-          base, head = pr['base']['sha'], pr['head']['sha']
+          pr = event.get('pull_request')
+          if not pr:
+              updates = [p for p in api(f'{repo}/pulls?base=main&state=open&per_page=100')
+                         if p['user']['login'] == 'dependabot[bot]' and not p['draft']
+                         and p['head']['ref'].startswith('dependabot/github_actions/actions-')
+                         and p['head']['repo']['full_name'] == repo]
+              if len(updates) != 1:
+                  print('No single open Dependabot group to recheck.')
+                  raise SystemExit(0)
+              pr = updates[0]
+          base = event.get('after') or pr['base']['sha']
+          head = pr['head']['sha']
           diff = api(f'{repo}/compare/{base}...{head}')
           path = '.github/workflows/build.yaml'
           if (len(diff['files']) != 1 or diff['files'][0]['filename'] != path
-                  or diff['files'][0]['status'] != 'modified' or diff['ahead_by'] != 1):
+                  or diff['files'][0]['status'] != 'modified' or diff['ahead_by'] != 1
+                  or diff['commits'][0]['author']['login'] != 'dependabot[bot]'
+                  or not diff['commits'][0]['commit']['verification']['verified']):
               raise SystemExit('Unexpected changes. Review manually.')
 
           inputs = {
@@ -93,12 +112,13 @@ jobs:
 
           if changed:
               with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-                  print('eligible=true', file=out)
+                  print(f"pr={pr['number']}", file=out)
+                  print(f'head={head}', file=out)
           PY
 
   merge:
     needs: check
-    if: needs.check.outputs.eligible == 'true'
+    if: needs.check.outputs.head != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -108,6 +128,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ needs.check.outputs.pr }}
+          HEAD_SHA: ${{ needs.check.outputs.head }}
         run: gh pr merge "$PR" --squash --auto --match-head-commit "$HEAD_SHA"
