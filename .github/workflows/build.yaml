@@ -26,6 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.check.outputs.version }}
+      source_sha: ${{ steps.check.outputs.source_sha }}
       tag: ${{ steps.check.outputs.tag }}
       build: ${{ steps.check.outputs.build }}
       requires: ${{ steps.check.outputs.requires }}
@@ -159,6 +160,15 @@ jobs:
               raise SystemExit(f'{tag} is immutable and cannot be updated in place.')
 
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              # Resolve the upstream tag once for all platforms in this build.
+              if matrix:
+                  source_sha = subprocess.check_output(
+                      ['gh', 'api', f'repos/davisking/dlib/commits/refs/tags/{version}', '--jq', '.sha'],
+                      text=True,
+                  ).strip()
+                  if not re.fullmatch(r'[0-9a-f]{40}', source_sha):
+                      raise SystemExit(f'Invalid dlib commit SHA for {version}')
+                  print(f'source_sha={source_sha}', file=output)
               print(f'version={version}', file=output)
               print(f'tag={tag}', file=output)
               print(f'build={str(bool(matrix)).lower()}', file=output)
@@ -171,6 +181,8 @@ jobs:
               print("release_id=" + (str(release['id']) if release else ''), file=output)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               print(f'### dlib {version}', file=summary)
+              if matrix:
+                  print(f'Source: [`{source_sha[:12]}`](https://github.com/davisking/dlib/commit/{source_sha})', file=summary)
               print(f'CPython 3.{minors[0]}–3.{minors[-1]} · {len(expected)} wheels to build', file=summary)
               print(f'Release: {tag}', file=summary)
               if repair and not matrix:
@@ -190,7 +202,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: davisking/dlib
-          ref: ${{ needs.resolve.outputs.version }}
+          ref: ${{ needs.resolve.outputs.source_sha }}
           path: dlib
           persist-credentials: false
 
