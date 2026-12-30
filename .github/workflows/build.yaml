@@ -108,14 +108,17 @@ jobs:
 
           tag = f'wheels-{version}'
           release = get_release(tag)
+          # The original 20.1 release used a run-specific tag. Keep its download URLs.
+          if release is None and version == 'v20.1':
+              release = get_release('wheels-v20.1-r52795355079-1')
+              if release:
+                  tag = release['tag_name']
           force = os.environ['FORCE'] == 'true'
 
           # Keep all historical wheels in the checksum manifest, even after rollover.
           previous = {}
           repair = False
           if release:
-              if release['draft']:
-                  raise SystemExit(f'{tag} is a draft. Repair it before rebuilding.')
               assets = {a['name']: a for a in release['assets']}
               for name, asset in assets.items():
                   if not name.endswith('.whl'):
@@ -195,7 +198,7 @@ jobs:
             local archive=${1##*/} sha=$2 url
             for url in "$1" "${3:-}"; do
               [[ -n "$url" ]] || break
-              if curl -fsSL --retry 3 "$url" -o "$archive" &&
+              if curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "$url" -o "$archive" &&
                 echo "$sha  $archive" | shasum -a 256 -c -; then
                 tar -xf "$archive"
                 return
@@ -291,11 +294,17 @@ jobs:
           set -euo pipefail
           for wheel in wheelhouse/*.whl; do
             [[ "$wheel" == *-macosx_11_0_arm64.whl ]] || { echo "Unexpected tag: $wheel"; exit 1; }
+            files=$(unzip -Z1 "$wheel")
+            grep -q '/LICENSE-image-libs\.txt$' <<< "$files" || { echo "::error::Missing image licenses in $wheel"; exit 1; }
+            if grep -Eq '\.dylib$' <<< "$files"; then
+              echo "::error::Unexpected bundled library in $wheel"
+              exit 1
+            fi
             unzip -p "$wheel" '_dlib_pybind11*.so' > "$RUNNER_TEMP/dlib.so"
-            links=$(otool -L "$RUNNER_TEMP/dlib.so")
+            links=$(otool -L "$RUNNER_TEMP/dlib.so" | tail -n +2)
             echo "$links"
-            if grep -Eq '/opt/homebrew/|/lib(gif|png|jpeg)[^/]*\.dylib' <<< "$links"; then
-              echo "::error::Unexpected dynamic image dependency in $wheel"
+            if grep -Ev '^[[:space:]]+(/usr/lib/|/System/Library/)' <<< "$links"; then
+              echo "::error::Unexpected non-system dependency in $wheel"
               exit 1
             fi
           done
@@ -352,6 +361,7 @@ jobs:
           print(f'Validated {len(names)} wheels')
           PY
           cd dist
+          export LC_ALL=C
           sha256sum *.whl > SHA256SUMS.txt
 
       - name: Update existing release and refresh checksums
@@ -501,10 +511,16 @@ jobs:
           TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           set -euo pipefail
+          drafts=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.draft) | .tag_name')
+          if grep -Fxq "$TAG" <<< "$drafts"; then
+            echo "::error::A draft already exists for $TAG. Check it before retrying."
+            exit 1
+          fi
+          upstream=$(gh api repos/davisking/dlib/releases/latest --jq '.tag_name')
+          latest=false
+          if [[ "$VERSION" == "$upstream" ]]; then latest=true; fi
           gh release create "$TAG" dist/* \
             --title "dlib ${VERSION#v} Wheels" \
             --notes "Unofficial binary builds of https://github.com/davisking/dlib/releases/tag/$VERSION. Built by https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID. Includes SHA256SUMS.txt. macOS 11+ ARM64, Windows AMD64, and Linux manylinux/musllinux x86_64/aarch64." \
-            --latest=false \
-            --draft
-          gh release edit "$TAG" --draft=false
+            --latest="$latest"
           echo "### Published $TAG" >> "$GITHUB_STEP_SUMMARY"
