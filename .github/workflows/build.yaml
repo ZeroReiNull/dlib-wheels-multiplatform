@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "dlib version (e.g. 19.24.6 or v19.24.6). Leave blank for the latest release."
+        description: "dlib version (blank for latest)"
         type: string
         required: false
       force:
-        description: "Rebuild even if a release exists"
+        description: "Rebuild existing release"
         type: boolean
         default: false
 
