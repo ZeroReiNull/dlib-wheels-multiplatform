@@ -3,6 +3,10 @@ name: Build dlib Wheels
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: "dlib version (e.g. 19.24.6 or v19.24.6). Leave blank for the latest release."
+        type: string
+        required: false
       force:
         description: "Rebuild even if a release exists"
         type: boolean
@@ -18,7 +22,7 @@ concurrency:
 
 jobs:
   resolve:
-    name: Resolve latest version
+    name: Resolve dlib version
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.check.outputs.version }}
@@ -31,10 +35,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          REQUESTED_VERSION: ${{ inputs.version }}
           FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
-          VERSION=$(gh api repos/davisking/dlib/releases/latest --jq '.tag_name')
+          RELEASE=latest
+          if [[ -n "$REQUESTED_VERSION" ]]; then
+            if [[ ! "$REQUESTED_VERSION" =~ ^v?[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+              echo "::error::Expected a dlib version such as 19.24.6 or v19.24.6"
+              exit 1
+            fi
+            RELEASE="tags/v${REQUESTED_VERSION#v}"
+          fi
+          VERSION=$(gh api "repos/davisking/dlib/releases/$RELEASE" --jq '.tag_name')
           if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
             echo "::error::Unexpected upstream version: $VERSION"
             exit 1
