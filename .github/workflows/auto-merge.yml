@@ -1,9 +1,9 @@
 name: Check Dependabot updates
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review]
+    types: [opened, reopened, synchronize, ready_for_review, edited]
 
 permissions: {}
 
@@ -12,7 +12,8 @@ jobs:
     if: >-
       github.event.pull_request.user.login == 'dependabot[bot]' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      !github.event.pull_request.draft
+      !github.event.pull_request.draft &&
+      (github.event.action != 'edited' || github.event.changes.title != null)
     runs-on: ubuntu-latest
     permissions:
       contents: read
