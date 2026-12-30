@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "dlib version (blank for latest)"
+        description: "Version (blank for latest)"
         type: string
         required: false
       force:
