@@ -33,6 +33,7 @@ jobs:
       matrix: ${{ steps.check.outputs.matrix }}
       release_id: ${{ steps.check.outputs.release_id }}
       previous: ${{ steps.check.outputs.previous }}
+      starters: ${{ steps.check.outputs.starters }}
       repair: ${{ steps.check.outputs.repair }}
     steps:
       - name: Check upstream and existing release
@@ -112,14 +113,24 @@ jobs:
 
           # Keep all historical wheels in the checksum manifest, even after rollover.
           previous = {}
+          starters = {}
           repair = False
           if release:
               assets = {a['name']: a for a in release['assets']}
               for name, asset in assets.items():
-                  if not name.endswith('.whl'):
+                  if re.search(r'\.(pending|backup)-\d+-\d+$', name):
+                      raise SystemExit(f'Interrupted update of {tag}: inspect {name} and restore a consistent release before retrying.')
+                  if not name.endswith('.whl') and name != 'SHA256SUMS.txt':
+                      continue
+                  if asset['state'] == 'starter' and asset.get('size') == 0 and not asset.get('digest'):
+                      starters[name] = asset['id']
+                      continue
+                  if asset['state'] != 'uploaded':
+                      raise SystemExit(f'Incomplete upload for {name}. Inspect the release before retrying.')
+                  if name == 'SHA256SUMS.txt':
                       continue
                   digest = asset.get('digest') or ''
-                  if asset['state'] != 'uploaded' or not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+                  if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
                       raise SystemExit(f'Incomplete upload or missing SHA256 for {name}')
                   previous[name] = digest.removeprefix('sha256:')
               manifest = ''.join(f'{previous[n]}  {n}\n' for n in sorted(previous))
@@ -140,6 +151,10 @@ jobs:
               if targets:
                   matrix.append(dict(platform=platform, os=runner, arch=arch, targets=' '.join(targets)))
 
+          for name in starters:
+              if name != 'SHA256SUMS.txt' and not any(re.fullmatch(p, name) for p in expected.values()):
+                  raise SystemExit(f'Cannot rebuild incomplete asset {name}. Inspect the release before retrying.')
+
           if release and release.get('immutable') and (matrix or repair):
               raise SystemExit(f'{tag} is immutable and cannot be updated in place.')
 
@@ -152,6 +167,7 @@ jobs:
               print(f'expected={json.dumps(expected)}', file=output)
               print(f'matrix={json.dumps(dict(include=matrix))}', file=output)
               print(f'previous={json.dumps(previous)}', file=output)
+              print(f'starters={json.dumps(starters)}', file=output)
               print("release_id=" + (str(release['id']) if release else ''), file=output)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               print(f'### dlib {version}', file=summary)
@@ -367,6 +383,7 @@ jobs:
           TAG: ${{ needs.resolve.outputs.tag }}
           RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
           PREVIOUS: ${{ needs.resolve.outputs.previous }}
+          STARTERS: ${{ needs.resolve.outputs.starters }}
           FORCE: ${{ inputs.force }}
           EXPECTED: ${{ needs.resolve.outputs.expected }}
         run: |
@@ -394,8 +411,9 @@ jobs:
                   raise SystemExit(f'Release {tag} changed or is read-only')
               return {a['name']: a for a in release['assets']}
 
-          def verify(expected):
-              current = assets()
+          def verify(expected, current=None):
+              if current is None:
+                  current = assets()
               actual = {n: a.get('digest') for n, a in current.items() if n.endswith('.whl')}
               if actual != {n: 'sha256:' + digest for n, digest in expected.items()}:
                   raise SystemExit('Remote wheels differ from the build plan. Run the workflow again.')
@@ -419,7 +437,21 @@ jobs:
                   raise SystemExit(f'Unexpected duplicate wheel: {wheel.name}')
               merged[wheel.name] = hashlib.sha256(wheel.read_bytes()).hexdigest()
 
-          current = verify(previous)
+          # Recheck the release after the build, before changing any assets.
+          current = assets()
+          for name in current:
+              if re.search(r'\.(pending|backup)-\d+-\d+$', name):
+                  raise SystemExit(f'Interrupted update of {tag}: inspect {name} before retrying.')
+          starters = json.loads(os.environ['STARTERS'])
+          for name, asset_id in starters.items():
+              asset = current.pop(name, {})
+              if (asset.get('id') != asset_id or asset.get('state') != 'starter'
+                      or asset.get('size') != 0 or asset.get('digest')):
+                  raise SystemExit(f'Incomplete asset {name} changed. Run the workflow again.')
+          verify(previous, current)
+          for name, asset_id in starters.items():
+              gh('api', '-X', 'DELETE', f'{api}/assets/{asset_id}')
+              print(f'Removed empty upload: {name}')
           if wheels and not force:
               gh('release', 'upload', tag, *map(str, wheels))
               current = verify(merged)
@@ -436,8 +468,6 @@ jobs:
           run = f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
           suffix = f'.pending-{run}'
           staged_names = {name + suffix for name in pending}
-          if staged_names.intersection(current):
-              raise SystemExit('Staging name conflict. Check the release before retrying.')
           history = []
           backups = {}
 
