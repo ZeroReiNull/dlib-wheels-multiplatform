@@ -3,7 +3,9 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      # Check before and after CPython's annual October release.
+      interval: cron
+      cronjob: "0 9 1,15 10 *"
     allow:
       - dependency-name: "pypa/cibuildwheel"
     groups:
