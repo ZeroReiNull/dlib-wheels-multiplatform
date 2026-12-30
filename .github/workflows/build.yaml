@@ -25,68 +25,62 @@ jobs:
     name: Resolve dlib and Python versions
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.check.outputs.version }}
-      source_sha: ${{ steps.check.outputs.source_sha }}
-      tag: ${{ steps.check.outputs.tag }}
-      build: ${{ steps.check.outputs.build }}
-      requires: ${{ steps.check.outputs.requires }}
-      expected: ${{ steps.check.outputs.expected }}
-      matrix: ${{ steps.check.outputs.matrix }}
-      release_id: ${{ steps.check.outputs.release_id }}
-      previous: ${{ steps.check.outputs.previous }}
-      starters: ${{ steps.check.outputs.starters }}
-      repair: ${{ steps.check.outputs.repair }}
+      version: ${{ steps.plan.outputs.version }}
+      source_sha: ${{ steps.plan.outputs.source_sha }}
+      requires: ${{ steps.plan.outputs.requires }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      expected: ${{ steps.plan.outputs.expected }}
+      release_id: ${{ steps.plan.outputs.release_id }}
+      previous: ${{ steps.plan.outputs.previous }}
     steps:
-      - name: Check upstream and existing release
-        id: check
-        shell: bash
+      - name: Plan wheels
+        id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          REQUESTED_VERSION: ${{ inputs.version }}
+          REQUESTED: ${{ inputs.version }}
           FORCE: ${{ inputs.force }}
+        shell: python
         run: |
-          set -euo pipefail
-          RELEASE=latest
-          if [[ -n "$REQUESTED_VERSION" ]]; then
-            if [[ ! "$REQUESTED_VERSION" =~ ^v?[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-              echo "::error::Expected a dlib version such as 19.24.6 or v19.24.6"
-              exit 1
-            fi
-            RELEASE="tags/v${REQUESTED_VERSION#v}"
-          fi
-          VERSION=$(gh api "repos/davisking/dlib/releases/$RELEASE" --jq '.tag_name')
-          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-            echo "::error::Unexpected upstream version: $VERSION"
-            exit 1
-          fi
+          import json, os, re, subprocess
 
-          curl -fsSL --retry 3 --retry-all-errors --connect-timeout 10 --max-time 30 \
-            https://peps.python.org/api/release-cycle.json -o cycles.json
-          VERSION="$VERSION" python - <<'PY'
-          import hashlib
-          import json
-          import os
-          import re
-          import subprocess
-          from pathlib import Path
+          def api(path, *args):
+              return subprocess.check_output(['gh', 'api', 'repos/' + path, *args], text=True).strip()
 
-          # Include EOL branches in the rolling window, but never prereleases.
-          window = 6
-          cycles = json.loads(Path('cycles.json').read_text())
-          minors = sorted(
-              int(key.split('.')[1]) for key, info in cycles.items()
-              if re.fullmatch(r'3\.[0-9]+', key)
-              and info['status'] in ('bugfix', 'security', 'end-of-life')
-          )[-window:]
-          if len(minors) != window or minors != list(range(minors[0], minors[0] + window)):
-              raise SystemExit(f'Expected {window} consecutive final CPython releases')
-          requires = f'>=3.{minors[0]},<3.{minors[-1] + 1}'
-          pythons = [f'cp3{minor}' for minor in minors]
+          requested = os.environ['REQUESTED']
+          if requested and not re.fullmatch(r'v?[0-9]+\.[0-9]+(?:\.[0-9]+)?', requested):
+              raise SystemExit('Expected a version such as 19.24.6 or v19.24.6')
+          ref = 'tags/v' + requested.removeprefix('v') if requested else 'latest'
+          version = api(f'davisking/dlib/releases/{ref}', '--jq', '.tag_name')
+          if not re.fullmatch(r'v[0-9]+\.[0-9]+(?:\.[0-9]+)?', version):
+              raise SystemExit(f'Unexpected upstream version: {version}')
 
-          # Use the same wheel checks for published assets and newly built files.
-          version = os.environ['VERSION']
-          number = version.removeprefix('v')
+          # The six most recent final CPython releases, including EOL versions.
+          cycles = json.loads(subprocess.check_output([
+              'curl', '-fsSL', '--retry', '3', '--retry-all-errors', '--connect-timeout', '10',
+              '--max-time', '30', 'https://peps.python.org/api/release-cycle.json']))
+          minors = sorted(int(v[2:]) for v, info in cycles.items() if re.fullmatch(r'3\.\d+', v)
+                          and info['status'] in ('bugfix', 'security', 'end-of-life'))[-6:]
+          if len(minors) != 6 or minors[-1] - minors[0] != 5:
+              raise SystemExit('Expected six consecutive final CPython releases')
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          tag = f'wheels-{version}'
+          data = api(f'{repo}/releases?per_page=100', '--paginate', '--jq', f'.[] | select(.tag_name == "{tag}")')
+          release = json.loads(data or '{}')
+          if release.get('draft'):
+              raise SystemExit(f'Inspect the existing draft for {tag} before retrying')
+          previous = {}
+          for asset in release.get('assets', []):
+              name = asset['name']
+              if asset['state'] != 'uploaded' or re.search(r'\.(pending|backup)-\d+-\d+$', name):
+                  raise SystemExit(f'Inspect incomplete upload {name} before retrying')
+              if name.endswith('.whl'):
+                  if not re.fullmatch(r'sha256:[0-9a-f]{64}', asset.get('digest') or ''):
+                      raise SystemExit(f'Missing SHA256 for {name}')
+                  previous[name] = asset['digest']
+
+          # Keep the same filename patterns for planning, validation and replacement.
+          number = version[1:]
           ver = re.escape(number) + (r'(?:\.0)?' if number.count('.') == 1 else '')
           platforms = {
               'manylinux_x86_64': ('ubuntu-latest', 'x86_64', 'manylinux.*_x86_64'),
@@ -97,53 +91,13 @@ jobs:
               'win_amd64': ('windows-latest', 'AMD64', 'win_amd64'),
           }
 
-          def get_release(tag):
-              result = subprocess.run(
-                  ['gh', 'api', f"repos/{os.environ['GH_REPO']}/releases/tags/{tag}"],
-                  text=True, capture_output=True,
-              )
-              if result.returncode == 0:
-                  return json.loads(result.stdout)
-              if 'HTTP 404' in result.stderr:
-                  return None
-              raise SystemExit(result.stderr)
-
-          tag = f'wheels-{version}'
-          release = get_release(tag)
           force = os.environ['FORCE'] == 'true'
-
-          # Keep all historical wheels in the checksum manifest, even after rollover.
-          previous = {}
-          starters = {}
-          repair = False
-          if release:
-              assets = {a['name']: a for a in release['assets']}
-              for name, asset in assets.items():
-                  if re.search(r'\.(pending|backup)-\d+-\d+$', name):
-                      raise SystemExit(f'Interrupted update of {tag}: inspect {name} and restore a consistent release before retrying.')
-                  if not name.endswith('.whl') and name != 'SHA256SUMS.txt':
-                      continue
-                  if asset['state'] == 'starter' and asset.get('size') == 0 and not asset.get('digest'):
-                      starters[name] = asset['id']
-                      continue
-                  if asset['state'] != 'uploaded':
-                      raise SystemExit(f'Incomplete upload for {name}. Inspect the release before retrying.')
-                  if name == 'SHA256SUMS.txt':
-                      continue
-                  digest = asset.get('digest') or ''
-                  if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
-                      raise SystemExit(f'Incomplete upload or missing SHA256 for {name}')
-                  previous[name] = digest.removeprefix('sha256:')
-              manifest = ''.join(f'{previous[n]}  {n}\n' for n in sorted(previous))
-              checksum = 'sha256:' + hashlib.sha256(manifest.encode()).hexdigest()
-              repair = assets.get('SHA256SUMS.txt', {}).get('digest') != checksum
-
-          # Supply exact cibuildwheel identifiers, skipping platforms with no work.
           expected = {}
           matrix = []
           for platform, (runner, arch, pattern) in platforms.items():
               targets = []
-              for py in pythons:
+              for minor in minors:
+                  py = f'cp3{minor}'
                   wheel = rf'dlib-{ver}-{py}-{py}-{pattern}\.whl'
                   if force or not any(re.fullmatch(wheel, name) for name in previous):
                       target = f'{py}-{platform}'
@@ -152,47 +106,30 @@ jobs:
               if targets:
                   matrix.append(dict(platform=platform, os=runner, arch=arch, targets=' '.join(targets)))
 
-          for name in starters:
-              if name != 'SHA256SUMS.txt' and not any(re.fullmatch(p, name) for p in expected.values()):
-                  raise SystemExit(f'Cannot rebuild incomplete asset {name}. Inspect the release before retrying.')
-
-          if release and release.get('immutable') and (matrix or repair):
-              raise SystemExit(f'{tag} is immutable and cannot be updated in place.')
-
+          if matrix and release.get('immutable'):
+              raise SystemExit(f'{tag} is immutable')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              # Resolve the upstream tag once for all platforms in this build.
-              if matrix:
-                  source_sha = subprocess.check_output(
-                      ['gh', 'api', f'repos/davisking/dlib/commits/refs/tags/{version}', '--jq', '.sha'],
-                      text=True,
-                  ).strip()
-                  if not re.fullmatch(r'[0-9a-f]{40}', source_sha):
-                      raise SystemExit(f'Invalid dlib commit SHA for {version}')
-                  print(f'source_sha={source_sha}', file=output)
               print(f'version={version}', file=output)
-              print(f'tag={tag}', file=output)
-              print(f'build={str(bool(matrix)).lower()}', file=output)
-              print(f'repair={str(repair and not matrix).lower()}', file=output)
-              print(f'requires={requires}', file=output)
+              print(f'requires=>=3.{minors[0]},<3.{minors[-1] + 1}', file=output)
               print(f'expected={json.dumps(expected)}', file=output)
-              print(f'matrix={json.dumps(dict(include=matrix))}', file=output)
               print(f'previous={json.dumps(previous)}', file=output)
-              print(f'starters={json.dumps(starters)}', file=output)
-              print("release_id=" + (str(release['id']) if release else ''), file=output)
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
-              print(f'### dlib {version}', file=summary)
+              print("release_id=" + str(release.get('id', '')), file=output)
               if matrix:
-                  print(f'Source: [`{source_sha[:12]}`](https://github.com/davisking/dlib/commit/{source_sha})', file=summary)
-              print(f'CPython 3.{minors[0]}–3.{minors[-1]} · {len(expected)} wheels to build', file=summary)
-              print(f'Release: {tag}', file=summary)
-              if repair and not matrix:
-                  print('Refresh checksums only.', file=summary)
-          PY
+                  sha = api(f'davisking/dlib/commits/refs/tags/{version}', '--jq', '.sha')
+                  if not re.fullmatch(r'[0-9a-f]{40}', sha):
+                      raise SystemExit(f'Invalid dlib commit SHA for {version}')
+                  print(f'source_sha={sha}', file=output)
+                  print(f'matrix={json.dumps(dict(include=matrix))}', file=output)
+
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              print(f'### dlib {version} · CPython 3.{minors[0]}–3.{minors[-1]} · {len(expected)} wheels to build', file=summary)
+              if matrix:
+                  print(f'Source: [`{sha[:12]}`](https://github.com/davisking/dlib/commit/{sha})', file=summary)
 
   build:
     name: ${{ matrix.platform }}
     needs: resolve
-    if: needs.resolve.outputs.build == 'true'
+    if: needs.resolve.outputs.matrix != ''
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -345,219 +282,95 @@ jobs:
     needs: [resolve, build]
     if: >-
       !cancelled() && needs.resolve.result == 'success' &&
-      (needs.build.result == 'success' ||
-       (needs.build.result == 'skipped' && needs.resolve.outputs.repair == 'true'))
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Download wheels
-        if: needs.resolve.outputs.build == 'true'
+        if: needs.resolve.outputs.matrix != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: wheels-*
           path: dist
           merge-multiple: true
 
-      - name: Validate requested wheels
-        if: needs.resolve.outputs.build == 'true'
-        env:
-          EXPECTED: ${{ needs.resolve.outputs.expected }}
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          import re
-          from pathlib import Path
-
-          expected = json.loads(os.environ['EXPECTED'])
-          names = [p.name for p in Path('dist').glob('*.whl')]
-          missing = [
-              target for target, pattern in expected.items()
-              if not any(re.fullmatch(pattern, name) for name in names)
-          ]
-          if missing:
-              raise SystemExit('Missing wheels: ' + ', '.join(missing)
-                               + '. Check that the pinned cibuildwheel supports these targets.')
-          if len(names) != len(expected):
-              raise SystemExit(f'Expected {len(expected)} wheels, got {len(names)}')
-          print(f'Validated {len(names)} wheels')
-          PY
-          cd dist
-          export LC_ALL=C
-          sha256sum *.whl > SHA256SUMS.txt
-
-      - name: Update existing release and refresh checksums
-        if: needs.resolve.outputs.release_id != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.resolve.outputs.tag }}
-          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
-          PREVIOUS: ${{ needs.resolve.outputs.previous }}
-          STARTERS: ${{ needs.resolve.outputs.starters }}
-          FORCE: ${{ inputs.force }}
-          EXPECTED: ${{ needs.resolve.outputs.expected }}
-        run: |
-          python - <<'PY'
-          import hashlib
-          import json
-          import os
-          import re
-          import subprocess
-          import time
-          from pathlib import Path
-
-          tag = os.environ['TAG']
-          api = f"repos/{os.environ['GH_REPO']}/releases"
-          previous = json.loads(os.environ['PREVIOUS'])
-          wheels = sorted(Path('dist').glob('*.whl'))
-          manifest = Path('SHA256SUMS.txt')
-
-          def gh(*args):
-              return subprocess.check_output(['gh', *args], text=True)
-
-          def assets():
-              release = json.loads(gh('api', f'{api}/tags/{tag}'))
-              if str(release['id']) != os.environ['RELEASE_ID'] or release['draft'] or release.get('immutable'):
-                  raise SystemExit(f'Release {tag} changed or is read-only')
-              return {a['name']: a for a in release['assets']}
-
-          def verify(expected, current=None):
-              if current is None:
-                  current = assets()
-              actual = {n: a.get('digest') for n, a in current.items() if n.endswith('.whl')}
-              if actual != {n: 'sha256:' + digest for n, digest in expected.items()}:
-                  raise SystemExit('Remote wheels differ from the build plan. Run the workflow again.')
-              return current
-
-          # Match by interpreter and platform, since a rebuild can change the OS tag.
-          force = os.environ['FORCE'] == 'true'
-          merged = previous.copy()
-          replacements = {}
-          if force:
-              for target, pattern in json.loads(os.environ['EXPECTED']).items():
-                  matches = [n for n in previous if re.fullmatch(pattern, n)]
-                  if len(matches) > 1:
-                      raise SystemExit(f'Ambiguous existing wheels for {target}')
-                  if matches:
-                      wheel = next(w for w in wheels if re.fullmatch(pattern, w.name))
-                      replacements[wheel.name] = matches[0]
-                      del merged[matches[0]]
-          for wheel in wheels:
-              if wheel.name in merged:
-                  raise SystemExit(f'Unexpected duplicate wheel: {wheel.name}')
-              merged[wheel.name] = hashlib.sha256(wheel.read_bytes()).hexdigest()
-
-          # Recheck the release after the build, before changing any assets.
-          current = assets()
-          for name in current:
-              if re.search(r'\.(pending|backup)-\d+-\d+$', name):
-                  raise SystemExit(f'Interrupted update of {tag}: inspect {name} before retrying.')
-          starters = json.loads(os.environ['STARTERS'])
-          for name, asset_id in starters.items():
-              asset = current.pop(name, {})
-              if (asset.get('id') != asset_id or asset.get('state') != 'starter'
-                      or asset.get('size') != 0 or asset.get('digest')):
-                  raise SystemExit(f'Incomplete asset {name} changed. Run the workflow again.')
-          verify(previous, current)
-          for name, asset_id in starters.items():
-              gh('api', '-X', 'DELETE', f'{api}/assets/{asset_id}')
-              print(f'Removed empty upload: {name}')
-          if wheels and not force:
-              gh('release', 'upload', tag, *map(str, wheels))
-              current = verify(merged)
-
-          manifest.write_text(''.join(f'{merged[n]}  {n}\n' for n in sorted(merged)))
-          digest = 'sha256:' + hashlib.sha256(manifest.read_bytes()).hexdigest()
-          pending = {w.name: w for w in wheels} if force else {}
-          if current.get(manifest.name, {}).get('digest') != digest:
-              pending[manifest.name] = manifest
-              if manifest.name in current:
-                  replacements[manifest.name] = manifest.name
-
-          # Stage and verify every replacement before renaming any published asset.
-          run = f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
-          suffix = f'.pending-{run}'
-          staged_names = {name + suffix for name in pending}
-          history = []
-          backups = {}
-
-          def rename(asset, name):
-              gh('api', '-X', 'PATCH', f"{api}/assets/{asset['id']}", '-f', f'name={name}')
-
-          def cleanup(files):
-              for name, asset in files.items():
-                  try:
-                      gh('api', '-X', 'DELETE', f"{api}/assets/{asset['id']}")
-                      time.sleep(1)
-                  except subprocess.CalledProcessError:
-                      print(f'::warning::Could not remove temporary asset {name}')
-
-          try:
-              for name, path in pending.items():
-                  staged = Path(name + suffix)
-                  os.link(path, staged)
-                  gh('release', 'upload', tag, str(staged))
-                  time.sleep(1)
-              snapshot = verify(previous if force else merged)
-              for name in pending:
-                  asset = snapshot[name + suffix]
-                  want = digest if name == manifest.name else 'sha256:' + merged[name]
-                  if asset.get('digest') != want or asset['state'] != 'uploaded':
-                      raise RuntimeError(f'Invalid staged upload for {name}')
-
-              # Keep the originals under temporary names until the full set verifies.
-              for name in pending:
-                  if name in replacements:
-                      old = snapshot[replacements[name]]
-                      backup = old['name'] + f'.backup-{run}'
-                      history.append(old)
-                      rename(old, backup)
-                      backups[backup] = old
-                  staged = snapshot[name + suffix]
-                  history.append(staged)
-                  rename(staged, name)
-                  time.sleep(2)
-              if verify(merged).get(manifest.name, {}).get('digest') != digest:
-                  raise RuntimeError('Published checksum verification failed')
-          except (Exception, KeyboardInterrupt, SystemExit):
-              # A failed request may already have succeeded on GitHub. Check by ID.
-              live = {a['id']: a['name'] for a in assets().values()}
-              for asset in reversed(history):
-                  if live.get(asset['id']) != asset['name']:
-                      try:
-                          rename(asset, asset['name'])
-                          time.sleep(1)
-                      except subprocess.CalledProcessError:
-                          print(f"::error::Could not restore asset {asset['id']}. Check the release backups.")
-              cleanup({n: a for n, a in assets().items() if n in staged_names})
-              raise
-          cleanup(backups)
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
-              replaced = len(replacements.keys() & merged.keys())
-              print(f'### {tag} · {replaced} replaced · {len(wheels) - replaced} added · {len(merged)} total', file=summary)
-          PY
-
-      - name: Create and publish release
-        if: needs.resolve.outputs.release_id == ''
+      - name: Validate wheels and publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.resolve.outputs.version }}
-          TAG: ${{ needs.resolve.outputs.tag }}
+          EXPECTED: ${{ needs.resolve.outputs.expected }}
+          PREVIOUS: ${{ needs.resolve.outputs.previous }}
+          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+          FORCE: ${{ inputs.force }}
+        shell: python
         run: |
-          set -euo pipefail
-          drafts=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.draft) | .tag_name')
-          if grep -Fxq "$TAG" <<< "$drafts"; then
-            echo "::error::A draft already exists for $TAG. Check it before retrying."
-            exit 1
-          fi
-          upstream=$(gh api repos/davisking/dlib/releases/latest --jq '.tag_name')
-          latest=false
-          if [[ "$VERSION" == "$upstream" ]]; then latest=true; fi
-          gh release create "$TAG" dist/* \
-            --title "dlib ${VERSION#v} Wheels" \
-            --notes "Unofficial binary builds of https://github.com/davisking/dlib/releases/tag/$VERSION. Built by https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID. Includes SHA256SUMS.txt. macOS 11+ ARM64, Windows AMD64, and Linux manylinux/musllinux x86_64/aarch64." \
-            --latest="$latest"
-          echo "### Published $TAG" >> "$GITHUB_STEP_SUMMARY"
+          import hashlib, json, os, re, subprocess
+          from pathlib import Path
+
+          def gh(*args):
+              return subprocess.check_output(['gh', *args], text=True).strip()
+
+          version = os.environ['VERSION']
+          tag = f'wheels-{version}'
+          repo = os.environ['GH_REPO']
+          api = f'repos/{repo}/releases'
+          previous = json.loads(os.environ['PREVIOUS'])
+          expected = json.loads(os.environ['EXPECTED'])
+          wheels = {p.name: p for p in Path('dist').glob('*.whl')}
+          if len(wheels) != len(expected):
+              raise SystemExit(f'Expected {len(expected)} wheels, got {len(wheels)}')
+
+          # Force rebuilds may change a wheel's OS tag. Preserve older Python versions.
+          obsolete = set()
+          for target, pattern in expected.items():
+              matches = [n for n in wheels if re.fullmatch(pattern, n)]
+              if len(matches) != 1:
+                  raise SystemExit(f'Expected one wheel for {target}, got {matches}')
+              if os.environ['FORCE'] == 'true':
+                  obsolete.update(n for n in previous if n != matches[0] and re.fullmatch(pattern, n))
+
+          digests = {n: d for n, d in previous.items() if n not in obsolete}
+          for name, path in wheels.items():
+              digests[name] = 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()
+          manifest = Path('SHA256SUMS.txt')
+          manifest.write_text(''.join(f'{digests[n][7:]}  {n}\n' for n in sorted(digests)))
+
+          if not os.environ['RELEASE_ID']:
+              drafts = gh('api', api + '?per_page=100', '--paginate', '--jq', '.[] | select(.draft) | .tag_name')
+              if tag in drafts.splitlines():
+                  raise SystemExit(f'Inspect the existing draft for {tag} before retrying')
+              latest = gh('api', 'repos/davisking/dlib/releases/latest', '--jq', '.tag_name')
+              notes = (f'Unofficial binary builds of https://github.com/davisking/dlib/releases/tag/{version}. '
+                       f'Built by https://github.com/{repo}/actions/runs/{os.environ["GITHUB_RUN_ID"]}. '
+                       'Includes SHA256SUMS.txt. macOS 11+ ARM64, Windows AMD64, and Linux '
+                       'manylinux/musllinux x86_64/aarch64.')
+              gh('release', 'create', tag, *wheels.values(), manifest, '--title', f'dlib {version[1:]} Wheels',
+                 '--notes', notes, '--latest=' + str(version == latest).lower())
+              raise SystemExit(0)
+
+          def verify(wanted):
+              release = json.loads(gh('api', f'{api}/tags/{tag}'))
+              if str(release['id']) != os.environ['RELEASE_ID'] or release['draft'] or release.get('immutable'):
+                  raise SystemExit(f'{tag} changed or is read-only')
+              assets = {a['name']: a for a in release['assets']}
+              if {n: a.get('digest') for n, a in assets.items() if n.endswith('.whl')} != wanted:
+                  raise SystemExit('Remote wheels differ from the build plan. Inspect the release and retry.')
+              return assets
+
+          assets = verify(previous)
+          if wheels:
+              flags = ['--clobber'] if os.environ['FORCE'] == 'true' else []
+              gh('release', 'upload', tag, *wheels.values(), *flags)
+              assets = verify(previous | digests)
+              for name in obsolete:
+                  gh('api', '-X', 'DELETE', f"{api}/assets/{assets[name]['id']}")
+              if obsolete:
+                  assets = verify(digests)
+
+          checksum = 'sha256:' + hashlib.sha256(manifest.read_bytes()).hexdigest()
+          if assets.get(manifest.name, {}).get('digest') != checksum:
+              gh('release', 'upload', tag, manifest, '--clobber')
+              if verify(digests)[manifest.name]['digest'] != checksum:
+                  raise SystemExit('Published checksum verification failed')

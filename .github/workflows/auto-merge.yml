@@ -4,105 +4,62 @@ on:
   pull_request:
     branches: [main]
     types: [opened, reopened, synchronize, ready_for_review]
-  # Recheck the open update group when the review rules change.
-  push:
-    branches: [main]
-    paths: [.github/workflows/auto-merge.yml]
 
 permissions: {}
 
 jobs:
   check:
     if: >-
-      github.event_name == 'push' ||
-      (github.event.pull_request.user.login == 'dependabot[bot]' &&
-       github.event.pull_request.head.repo.full_name == github.repository &&
-       !github.event.pull_request.draft)
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
     outputs:
-      pr: ${{ steps.verify.outputs.pr }}
       head: ${{ steps.verify.outputs.head }}
     steps:
-      # Read metadata only. Never check out or run the PR in this workflow.
-      - name: Verify the cibuildwheel pin and build targets
+      - name: Verify a single signed cibuildwheel update
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: python
         run: |
-          python - <<'PY'
-          import base64, json, os, re, subprocess, tomllib
-          from pathlib import Path
-          from urllib.request import urlopen
+          import json, os, re, subprocess
 
           def api(path):
               return json.loads(subprocess.check_output(['gh', 'api', 'repos/' + path]))
 
-          def read(repo, ref, path):
-              data = api(f'{repo}/contents/{path}?ref={ref}')
-              return base64.b64decode(data['content']).decode()
-
-          event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          # Inspect the exact commit pair without checking out PR code.
           repo = os.environ['GITHUB_REPOSITORY']
-          pr = event.get('pull_request')
-          if not pr:
-              updates = [p for p in api(f'{repo}/pulls?base=main&state=open&per_page=100')
-                         if p['user']['login'] == 'dependabot[bot]' and not p['draft']
-                         and p['head']['ref'].startswith('dependabot/github_actions/actions-')
-                         and p['head']['repo']['full_name'] == repo]
-              if len(updates) != 1:
-                  print('No single open Dependabot group to recheck.')
-                  raise SystemExit(0)
-              pr = updates[0]
-          base = event.get('after') or pr['base']['sha']
-          head = pr['head']['sha']
-          diff = api(f'{repo}/compare/{base}...{head}')
-          path = '.github/workflows/build.yaml'
-          if (len(diff['files']) != 1 or diff['files'][0]['filename'] != path
-                  or diff['files'][0]['status'] != 'modified' or diff['ahead_by'] != 1
-                  or diff['commits'][0]['author']['login'] != 'dependabot[bot]'
-                  or not diff['commits'][0]['commit']['verification']['verified']):
+          head = os.environ['HEAD_SHA']
+          diff = api(f"{repo}/compare/{os.environ['BASE']}...{head}")
+          if diff['ahead_by'] != 1 or len(diff['files']) != 1:
+              raise SystemExit('Expected a single commit and file')
+          commit, change = diff['commits'][0], diff['files'][0]
+          if (commit['author']['login'] != 'dependabot[bot]' or not commit['commit']['verification']['verified']
+                  or change['filename'] != '.github/workflows/build.yaml' or change['status'] != 'modified'
+                  or change['additions'] != 1 or change['deletions'] != 1):
               raise SystemExit('Unexpected changes. Review manually.')
 
-          before = read(repo, base, path).splitlines()
-          after = read(repo, head, path).splitlines()
-          changes = [(a, b) for a, b in zip(before, after, strict=True) if a != b]
-          pin = re.compile(r'        uses: pypa/cibuildwheel@([0-9a-f]{40}) # v(\d+\.\d+\.\d+)')
-          if len(changes) != 1 or not all(pin.fullmatch(line) for line in changes[0]):
-              print('Only a standalone cibuildwheel update can merge automatically.')
-              raise SystemExit(0)
-
-          old, new = (pin.fullmatch(line) for line in changes[0])
-          previous, version = (tuple(map(int, m[2].split('.'))) for m in (old, new))
-          if version[0] != previous[0] or version <= previous or old[1] == new[1]:
+          pin = r'        uses: pypa/cibuildwheel@([0-9a-f]{40}) # v(\d+\.\d+\.\d+)'
+          update = re.search(r'^-' + pin + r'\n\+' + pin + '$', change['patch'], re.M)
+          if not update:
+              raise SystemExit('Expected only a cibuildwheel pin change')
+          old_sha, old, sha, new = update.groups()
+          before, after = (tuple(map(int, v.split('.'))) for v in (old, new))
+          if before[0] != after[0] or after <= before or sha == old_sha:
               print('This version change requires manual review.')
               raise SystemExit(0)
 
-          action, sha, tag = 'pypa/cibuildwheel', new[1], 'v' + new[2]
-          release = api(f'{action}/releases/tags/{tag}')
-          if release['prerelease'] or release['draft'] or api(f'{action}/commits/{tag}')['sha'] != sha:
-              raise SystemExit(f'{action} does not match a stable release.')
-          if not re.search(r'^  package-dir:', read(action, sha, 'action.yml'), re.M):
-              raise SystemExit('Missing cibuildwheel input: package-dir')
-
-          config = tomllib.loads(read(action, sha, 'cibuildwheel/resources/build-platforms.toml'))
-          ids = {row['identifier'] for os_name in ('linux', 'windows', 'macos')
-                 for row in config[os_name]['python_configurations']}
-          with urlopen('https://peps.python.org/api/release-cycle.json', timeout=20) as r:
-              cycles = json.load(r)
-          minors = sorted(int(v[2:]) for v, data in cycles.items() if re.fullmatch(r'3\.\d+', v)
-                          and data['status'] in ('bugfix', 'security', 'end-of-life'))[-6:]
-          targets = re.findall(r"^ +'(\w+)': \('[^']+', '[^']+',", '\n'.join(after), re.M)
-          missing = {f'cp3{m}-{t}' for m in minors for t in targets} - ids
-          if len(minors) != 6 or len(targets) != 6 or missing:
-              raise SystemExit(f'Check cibuildwheel coverage. Missing: {sorted(missing)}')
-          print(f'Checked {action} {tag}')
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-              print(f"pr={pr['number']}", file=out)
-              print(f'head={head}', file=out)
-          PY
+          release = api(f'pypa/cibuildwheel/releases/tags/v{new}')
+          if release['prerelease'] or release['draft'] or api(f'pypa/cibuildwheel/commits/refs/tags/v{new}')['sha'] != sha:
+              raise SystemExit('The pin does not match a stable release')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'head={head}', file=output)
 
   merge:
     needs: check
@@ -116,6 +73,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PR: ${{ needs.check.outputs.pr }}
+          PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ needs.check.outputs.head }}
         run: gh pr merge "$PR" --squash --auto --match-head-commit "$HEAD_SHA"
