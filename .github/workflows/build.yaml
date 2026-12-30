@@ -30,6 +30,10 @@ jobs:
       build: ${{ steps.check.outputs.build }}
       requires: ${{ steps.check.outputs.requires }}
       expected: ${{ steps.check.outputs.expected }}
+      matrix: ${{ steps.check.outputs.matrix }}
+      release_id: ${{ steps.check.outputs.release_id }}
+      previous: ${{ steps.check.outputs.previous }}
+      repair: ${{ steps.check.outputs.repair }}
     steps:
       - name: Check upstream and existing release
         id: check
@@ -58,6 +62,7 @@ jobs:
           curl -fsSL --retry 3 --retry-all-errors --connect-timeout 10 --max-time 30 \
             https://peps.python.org/api/release-cycle.json -o cycles.json
           VERSION="$VERSION" python - <<'PY'
+          import hashlib
           import json
           import os
           import re
@@ -82,16 +87,12 @@ jobs:
           number = version.removeprefix('v')
           ver = re.escape(number) + (r'(?:\.0)?' if number.count('.') == 1 else '')
           platforms = {
-              'manylinux_x86_64': 'manylinux.*_x86_64',
-              'manylinux_aarch64': 'manylinux.*_aarch64',
-              'musllinux_x86_64': 'musllinux.*_x86_64',
-              'musllinux_aarch64': 'musllinux.*_aarch64',
-              'macosx_arm64': 'macosx_.*_arm64',
-              'win_amd64': 'win_amd64',
-          }
-          expected = {
-              f'{py}-{platform}': rf'dlib-{ver}-{py}-{py}-{pattern}\.whl'
-              for py in pythons for platform, pattern in platforms.items()
+              'manylinux_x86_64': ('ubuntu-latest', 'x86_64', 'manylinux.*_x86_64'),
+              'manylinux_aarch64': ('ubuntu-26.04-arm', 'aarch64', 'manylinux.*_aarch64'),
+              'musllinux_x86_64': ('ubuntu-latest', 'x86_64', 'musllinux.*_x86_64'),
+              'musllinux_aarch64': ('ubuntu-26.04-arm', 'aarch64', 'musllinux.*_aarch64'),
+              'macosx_arm64': ('macos-latest', 'arm64', 'macosx_.*_arm64'),
+              'win_amd64': ('windows-latest', 'AMD64', 'win_amd64'),
           }
 
           def get_release(tag):
@@ -105,36 +106,63 @@ jobs:
                   return None
               raise SystemExit(result.stderr)
 
-          # Only add a range suffix when an earlier release used a different Python set.
-          base = f'wheels-{version}'
-          build = True
-          for tag in (base, f'{base}-{pythons[0]}-{pythons[-1]}'):
-              release = get_release(tag)
-              if release is None:
-                  break
-              if os.environ['FORCE'] == 'true':
-                  tag += f"-r{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
-                  break
-              names = {asset['name'] for asset in release['assets']}
-              if release['draft'] or 'SHA256SUMS.txt' not in names:
-                  raise SystemExit(f'{tag} is a draft or missing checksums. Repair it or use force.')
-              if all(any(re.fullmatch(pattern, name) for name in names)
-                     for pattern in expected.values()):
-                  build = False
-                  break
-              if tag != base or sum(n.endswith('.whl') for n in names) < len(expected):
-                  raise SystemExit(f'Incomplete release {tag}. Repair it or use force.')
+          tag = f'wheels-{version}'
+          release = get_release(tag)
+          if release and os.environ['FORCE'] == 'true':
+              tag += f"-r{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+              release = None
+
+          # Keep all historical wheels in the checksum manifest, even after rollover.
+          previous = {}
+          repair = False
+          if release:
+              if release['draft']:
+                  raise SystemExit(f'{tag} is a draft. Repair it manually or use force.')
+              assets = {a['name']: a for a in release['assets']}
+              for name, asset in assets.items():
+                  if not name.endswith('.whl'):
+                      continue
+                  digest = asset.get('digest') or ''
+                  if asset['state'] != 'uploaded' or not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+                      raise SystemExit(f'Incomplete upload or missing SHA256 for {name}')
+                  previous[name] = digest.removeprefix('sha256:')
+              manifest = ''.join(f'{previous[n]}  {n}\n' for n in sorted(previous))
+              checksum = 'sha256:' + hashlib.sha256(manifest.encode()).hexdigest()
+              repair = assets.get('SHA256SUMS.txt', {}).get('digest') != checksum
+
+          # Supply exact cibuildwheel identifiers, skipping platforms with no work.
+          expected = {}
+          matrix = []
+          for platform, (runner, arch, pattern) in platforms.items():
+              targets = []
+              for py in pythons:
+                  wheel = rf'dlib-{ver}-{py}-{py}-{pattern}\.whl'
+                  if not any(re.fullmatch(wheel, name) for name in previous):
+                      target = f'{py}-{platform}'
+                      expected[target] = wheel
+                      targets.append(target)
+              if targets:
+                  matrix.append(dict(platform=platform, os=runner, arch=arch, targets=' '.join(targets)))
+
+          if release and release.get('immutable') and (matrix or repair):
+              raise SystemExit(f'{tag} is immutable. Use force to build a separate release.')
 
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               print(f'version={version}', file=output)
               print(f'tag={tag}', file=output)
-              print(f'build={str(build).lower()}', file=output)
+              print(f'build={str(bool(matrix)).lower()}', file=output)
+              print(f'repair={str(repair and not matrix).lower()}', file=output)
               print(f'requires={requires}', file=output)
               print(f'expected={json.dumps(expected)}', file=output)
+              print(f'matrix={json.dumps(dict(include=matrix))}', file=output)
+              print(f'previous={json.dumps(previous)}', file=output)
+              print("release_id=" + (str(release['id']) if release else ''), file=output)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               print(f'### dlib {version}', file=summary)
-              print(f'CPython 3.{minors[0]}–3.{minors[-1]} · {len(expected)} wheels', file=summary)
-              print(f'Build: {build} · Release: {tag}', file=summary)
+              print(f'CPython 3.{minors[0]}–3.{minors[-1]} · {len(expected)} wheels to build', file=summary)
+              print(f'Release: {tag}', file=summary)
+              if repair and not matrix:
+                  print('Refresh checksums only.', file=summary)
           PY
 
   build:
@@ -144,14 +172,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { platform: manylinux_x86_64, os: ubuntu-latest, arch: x86_64 }
-          - { platform: manylinux_aarch64, os: ubuntu-26.04-arm, arch: aarch64 }
-          - { platform: musllinux_x86_64, os: ubuntu-latest, arch: x86_64 }
-          - { platform: musllinux_aarch64, os: ubuntu-26.04-arm, arch: aarch64 }
-          - { platform: macosx_arm64, os: macos-latest, arch: arm64 }
-          - { platform: win_amd64, os: windows-latest, arch: AMD64 }
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     steps:
       - name: Checkout official dlib
         uses: actions/checkout@v7
@@ -247,7 +268,7 @@ jobs:
           package-dir: dlib
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
-          CIBW_BUILD: cp3*-${{ matrix.platform }}
+          CIBW_BUILD: ${{ matrix.targets }}
           CIBW_SKIP: "cp3*t-*"
           CIBW_PROJECT_REQUIRES_PYTHON: ${{ needs.resolve.outputs.requires }}
           CIBW_BUILD_VERBOSITY: 1
@@ -292,19 +313,24 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [resolve, build]
-    if: needs.resolve.outputs.build == 'true'
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' &&
+      (needs.build.result == 'success' ||
+       (needs.build.result == 'skipped' && needs.resolve.outputs.repair == 'true'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Download wheels
+        if: needs.resolve.outputs.build == 'true'
         uses: actions/download-artifact@v8
         with:
           pattern: wheels-*
           path: dist
           merge-multiple: true
 
-      - name: Validate all platforms and versions
+      - name: Validate requested wheels
+        if: needs.resolve.outputs.build == 'true'
         env:
           EXPECTED: ${{ needs.resolve.outputs.expected }}
         run: |
@@ -330,7 +356,74 @@ jobs:
           cd dist
           sha256sum *.whl > SHA256SUMS.txt
 
+      - name: Append missing wheels and refresh checksums
+        if: needs.resolve.outputs.release_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+          PREVIOUS: ${{ needs.resolve.outputs.previous }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          tag = os.environ['TAG']
+          api = f"repos/{os.environ['GH_REPO']}/releases"
+          previous = json.loads(os.environ['PREVIOUS'])
+          wheels = sorted(Path('dist').glob('*.whl'))
+          manifest = Path('SHA256SUMS.txt')
+
+          def gh(*args):
+              return subprocess.check_output(['gh', *args], text=True)
+
+          def verify(expected):
+              release = json.loads(gh('api', f'{api}/tags/{tag}'))
+              if str(release['id']) != os.environ['RELEASE_ID'] or release['draft'] or release.get('immutable'):
+                  raise SystemExit(f'Release {tag} changed or is read-only')
+              assets = {a['name']: a for a in release['assets']}
+              actual = {n: a.get('digest') for n, a in assets.items() if n.endswith('.whl')}
+              if actual != {n: 'sha256:' + digest for n, digest in expected.items()}:
+                  raise SystemExit('Remote wheels differ from the build plan. Run the workflow again.')
+              return assets.get(manifest.name)
+
+          verify(previous)
+          merged = previous.copy()
+          for wheel in wheels:
+              if wheel.name in previous:
+                  raise SystemExit(f'Refusing to replace {wheel.name}')
+              merged[wheel.name] = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          if wheels:
+              gh('release', 'upload', tag, *map(str, wheels))
+
+          # Never overwrite wheels. Only replace the manifest after verifying all digests.
+          old = verify(merged)
+          manifest.write_text(''.join(f'{merged[n]}  {n}\n' for n in sorted(merged)))
+          digest = 'sha256:' + hashlib.sha256(manifest.read_bytes()).hexdigest()
+          if not old or old.get('digest') != digest:
+              if old:
+                  backup = f"{api}/assets/{old['id']}"
+                  gh('api', '-X', 'PATCH', backup, '-f', f"name={manifest.name}.backup-{old['id']}")
+              try:
+                  gh('release', 'upload', tag, manifest.name)
+              except subprocess.CalledProcessError:
+                  if old:
+                      gh('api', '-X', 'PATCH', backup, '-f', f'name={manifest.name}')
+                  raise
+              if (verify(merged) or {}).get('digest') != digest:
+                  raise SystemExit('Checksum upload verification failed. Run the workflow again.')
+              if old:
+                  gh('api', '-X', 'DELETE', backup)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              print(f'### {tag} · {len(wheels)} added · {len(merged)} wheels total', file=summary)
+          PY
+
       - name: Create and publish release
+        if: needs.resolve.outputs.release_id == ''
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
