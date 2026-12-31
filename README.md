@@ -1,5 +1,7 @@
 # dlib wheels
 
+[![Build dlib Wheels](https://github.com/ZeroReiNull/dlib-wheels-multiplatform/actions/workflows/build.yaml/badge.svg)](https://github.com/ZeroReiNull/dlib-wheels-multiplatform/actions/workflows/build.yaml)
+
 Unofficial [dlib](https://github.com/davisking/dlib) wheels for Windows, macOS and Linux. No CMake or C++ compiler required.
 
 ## Installation
