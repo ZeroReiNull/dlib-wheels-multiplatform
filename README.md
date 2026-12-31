@@ -25,6 +25,6 @@ uv pip install ./dlib-20.1.0-cp312-cp312-win_amd64.whl
 
 ---
 
-The [build workflow](.github/workflows/build.yaml) compiles dlib without GUI or GIF support. Inspired by [alesanfra/dlib-wheels](https://github.com/alesanfra/dlib-wheels).
+The [build workflow](.github/workflows/build.yaml) compiles dlib without GUI. Inspired by [alesanfra/dlib-wheels](https://github.com/alesanfra/dlib-wheels).
 
 [MIT license](LICENSE) · [Third-party licenses](THIRD_PARTY_LICENSES.md)
